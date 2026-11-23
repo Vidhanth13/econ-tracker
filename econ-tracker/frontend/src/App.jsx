@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  getMonths, getCategories,
+  getMonths, getCategories, getTrend,
   getHeadline, getMomentum, getDrivers, getHistory,
   getJoltsOverview, getCesOverview, getPceOverview, getCalendar,
   getJournal, addJournal, patchJournal, delJournal,
 } from "./api";
+import LineChart from "./LineChart";
 import PPIExplorer from "./PPIExplorer";
 import JoltsExplorer from "./JoltsExplorer";
 import PceExplorer from "./PceExplorer";
@@ -307,6 +308,7 @@ function SurveyDashboard({ survey }) {
   const [drivers, setDrivers] = useState(null);
   const [lookback, setLookback] = useState(1);
   const [history, setHistory] = useState([]);
+  const [trend, setTrend] = useState([]);
 
   // bootstrap — re-runs when the survey changes
   useEffect(() => {
@@ -320,6 +322,11 @@ function SurveyDashboard({ survey }) {
         if (m.length) { setTo(m[m.length - 1].value); setFrom(m[Math.max(0, m.length - 37)].value); }
       });
   }, [survey]);
+
+  // trend follows item + range
+  useEffect(() => {
+    if (from && to) getTrend(item, from, to, survey).then(setTrend);
+  }, [item, from, to, survey]);
 
   // drivers follow level + lookback window
   useEffect(() => { getDrivers(level, lookback, null, survey).then(setDrivers); }, [level, lookback]);
@@ -405,6 +412,38 @@ function SurveyDashboard({ survey }) {
         </div>
         );
       })()}
+
+      {/* Row 3 — Trend chart */}
+      <div className="bg-[#121821] border border-[#1e2733] rounded-xl p-5 mb-4">
+        <div className="flex items-center justify-between mb-3 flex-wrap gap-3">
+          <div className="flex items-end gap-3 flex-wrap">
+            <div>
+              <div className="text-lg font-medium flex items-center gap-2">
+                {itemName}
+                {trend.length > 0 && trend[0].basis === "NSA" && (
+                  <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-[#1f2d3d] text-[#d29922] border border-[#3d2e12]"
+                    title="Seasonally-adjusted data for this category only begins later at BLS. Showing the unadjusted (NSA) series so the full history is visible — read the YoY line, not MoM.">NSA · deep history</span>
+                )}
+              </div>
+              <div className="text-xs text-slate-500">{label(from)} → {label(to)}</div>
+            </div>
+            <select value={item} onChange={(e) => setItem(e.target.value)}
+              className="bg-[#0d1117] border border-[#30363d] rounded-md px-3 py-2 text-sm min-w-[220px]">
+              {cats.map((c) => <option key={c.item_code} value={c.item_code}>{" ".repeat(c.display_level * 2)}{c.item_name}</option>)}
+            </select>
+            <Select value={from} onChange={setFrom} options={months} />
+            <span className="text-slate-600 pb-2">→</span>
+            <Select value={to} onChange={setTo} options={months} />
+          </div>
+          <div className="flex items-center gap-1 bg-[#0d1117] rounded-lg p-1 border border-[#1e2733]">
+            {[["yoy_pct", "YoY %"], ["mom_pct", "MoM %"], ["value", "Index"]].map(([m, lbl]) => (
+              <button key={m} onClick={() => setMetric(m)}
+                className={`px-3 py-1 rounded-md text-xs ${metric === m ? "bg-[#1f6feb] text-white" : "text-slate-400 hover:text-slate-200"}`}>{lbl}</button>
+            ))}
+          </div>
+        </div>
+        <LineChart data={trend} metric={metric} color={metric === "value" ? "#58a6ff" : "#a371f7"} />
+      </div>
 
       {/* Row 4 — drivers (full width) */}
       <div className="bg-[#121821] border border-[#1e2733] rounded-xl p-5 mb-4">
