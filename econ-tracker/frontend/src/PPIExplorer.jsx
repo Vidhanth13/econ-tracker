@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { getNode, getTrend, getMomentum, getHistory, getCategories, getMonths } from "./api";
-import LineChart from "./LineChart";
+import { getNode, getMomentum, getHistory, getCategories, getMonths } from "./api";
 
 const UP = "#3fb950", DOWN = "#f85149", AMBER = "#f0883e";
 
@@ -40,7 +39,6 @@ export default function PPIExplorer() {
   const [to, setTo] = useState("");
 
   const [node, setNode] = useState(null);
-  const [trend, setTrend] = useState([]);
   const [momentum, setMomentum] = useState(null);
   const [history, setHistory] = useState([]);
 
@@ -65,8 +63,6 @@ export default function PPIExplorer() {
     getMomentum(sel, 24, "ppi", cls).then(setMomentum);
     getHistory(sel, 24, "ppi", cls).then(setHistory);
   }, [sel, cls]);
-  // trend follows selection + range
-  useEffect(() => { if (sel && from && to) getTrend(sel, from, to, "ppi", cls).then(setTrend); }, [sel, from, to, cls]);
 
   const byCode = useMemo(() => Object.fromEntries(cats.map((c) => [c.item_code, c])), [cats]);
   const code = (ic) => ic.slice(2);
@@ -204,35 +200,6 @@ export default function PPIExplorer() {
             </div>
           </div>
         )}
-
-        {/* trend over time */}
-        <div className="bg-[#121821] border border-[#1e2733] rounded-xl p-5">
-          <div className="flex items-center justify-between mb-3 flex-wrap gap-3">
-            <div className="text-lg font-medium">Trend over time</div>
-            <div className="flex items-center gap-2 flex-wrap">
-              <div className="flex items-center gap-1.5">
-                <RangeSelect value={from} onChange={setFrom} options={months} />
-                <span className="text-slate-600 text-sm">→</span>
-                <RangeSelect value={to} onChange={setTo} options={months} />
-              </div>
-              <div className="flex items-center gap-1 bg-[#0d1117] rounded-lg p-1 border border-[#1e2733]">
-                {[[12, "1Y"], [36, "3Y"], [60, "5Y"], [0, "Max"]].map(([n, l]) => (
-                  <button key={l} onClick={() => setRange(n)}
-                    className="px-2.5 py-1 rounded-md text-xs text-slate-400 hover:text-slate-200">{l}</button>
-                ))}
-              </div>
-              <div className="flex items-center gap-1 bg-[#0d1117] rounded-lg p-1 border border-[#1e2733]">
-                {[["yoy_pct", "YoY %"], ["mom_pct", "MoM %"], ["value", "Index"]].map(([m, l]) => (
-                  <button key={m} onClick={() => setMetric(m)}
-                    className={`px-3 py-1 rounded-md text-xs ${metric === m ? "bg-[#1f6feb] text-white" : "text-slate-400 hover:text-slate-200"}`}>{l}</button>
-                ))}
-              </div>
-            </div>
-          </div>
-          <LineChart data={trend} metric={metric} color={metric === "value" ? "#58a6ff" : "#a371f7"} domain={{ from, to }} />
-          {trend.length > 0 && trend[0].period > from &&
-            <div className="text-xs text-slate-500 mt-2">Series data begins {trend[0].label} — no earlier history exists for this category.</div>}
-        </div>
 
         {/* momentum bars — monthly or quarterly */}
         {momentum && (
