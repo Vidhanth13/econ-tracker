@@ -18,7 +18,7 @@ FEEDS = [
     "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
     "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
 ]
-UA = "Mozilla/5.0 (econ_data calendar ingest; vbheemsan1@gmail.com)"
+UA = os.environ.get("CAL_UA") or "Mozilla/5.0 (compatible; econ_data calendar ingest)"
 PSQL = r"C:/PostgreSQL/bin/psql.exe"
 HOST, USER, DB = "localhost", "jarvis", "econ_data"
 
@@ -65,28 +65,63 @@ def main():
     with open(tsv, "w", encoding="utf-8", newline="") as f:
         csv.writer(f, delimiter="\t", lineterminator="\n").writerows(rows)
 
+    # Persistent stage table so we can diff before upserting (emit ETL_RESULT).
     sql = f"""
-CREATE TEMP TABLE _stage (event_at timestamptz, country text, title text,
+DROP TABLE IF EXISTS calendar.evt_stage;
+CREATE TABLE calendar.evt_stage (event_at timestamptz, country text, title text,
                           impact text, forecast text, previous text, actual text);
-\\copy _stage FROM '{tsv}' WITH (FORMAT csv, DELIMITER E'\\t');
+\\copy calendar.evt_stage FROM '{tsv}' WITH (FORMAT csv, DELIMITER E'\\t');
+
+\\echo ETL_DIFF_START
+SELECT
+  (SELECT count(*) FROM calendar.evt_stage s
+     LEFT JOIN calendar.event e USING (country, title, event_at)
+     WHERE e.id IS NULL) AS new_events,
+  (SELECT count(*) FROM calendar.evt_stage s
+     JOIN calendar.event e USING (country, title, event_at)
+     WHERE e.actual IS NULL AND NULLIF(s.actual,'') IS NOT NULL) AS filled_actuals;
+\\echo ETL_DIFF_END
+
 INSERT INTO calendar.event (event_at, country, title, impact, forecast, previous, actual)
-SELECT event_at, country, title, impact, forecast, previous, actual FROM _stage
+SELECT event_at, country, title, impact, forecast, previous, NULLIF(actual,'') FROM calendar.evt_stage
 ON CONFLICT (country, title, event_at) DO UPDATE
    SET impact   = EXCLUDED.impact,
        forecast = EXCLUDED.forecast,
        previous = EXCLUDED.previous,
        actual   = COALESCE(EXCLUDED.actual, calendar.event.actual),
        fetched_at = now();
-SELECT count(*) AS total, min(event_at) AS earliest, max(event_at) AS latest FROM calendar.event;
+DROP TABLE IF EXISTS calendar.evt_stage;
 """
     sqlf = os.path.join(tmp, "load.sql")
     open(sqlf, "w", encoding="utf-8").write(sql)
-    r = subprocess.run([PSQL, "-h", HOST, "-U", USER, "-d", DB, "-v", "ON_ERROR_STOP=1", "-f", sqlf],
+    r = subprocess.run([PSQL, "-h", HOST, "-U", USER, "-d", DB, "-t", "-A", "-F", "|",
+                        "-v", "ON_ERROR_STOP=1", "-f", sqlf],
                        capture_output=True, text=True, env={**os.environ})
     print(r.stdout.strip())
     if r.returncode:
         print("ERROR:", r.stderr.strip())
         raise SystemExit(1)
+
+    # parse the diff row between the echo markers
+    new_events, filled = 0, 0
+    out = r.stdout.splitlines()
+    try:
+        i = out.index("ETL_DIFF_START")
+        new_events, filled = (int(x) for x in out[i + 1].split("|"))
+    except Exception:
+        pass
+    changed = new_events > 0 or filled > 0
+    if changed:
+        bits = []
+        if new_events:
+            bits.append(f"{new_events} new event{'s' if new_events != 1 else ''}")
+        if filled:
+            bits.append(f"{filled} actual{'s' if filled != 1 else ''} filled")
+        msg = "Added " + " · ".join(bits)
+    else:
+        msg = "No changes — calendar already up to date"
+    print("ETL_RESULT=" + json.dumps({"survey": "calendar", "changed": changed,
+          "added": [], "updated": new_events + filled, "latest": None, "message": msg}))
 
 
 if __name__ == "__main__":

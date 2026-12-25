@@ -20,8 +20,13 @@ export const getNode = (item, lookback = 1, survey = "ppi", cls = "fd") =>
 export const getJoltsOverview = (spark = 24) => j(`/api/jolts/overview?spark=${spark}`);
 export const getCesOverview = (spark = 24) => j(`/api/ces/overview?spark=${spark}`);
 export const getPceOverview = () => j(`/api/pce/overview`);
-export const getCalendar = (country = "USD", impacts = "High,Medium") =>
-  j(`/api/calendar?country=${country}&impacts=${impacts}`);
+export const getCalendar = (country = "USD", impacts = "High,Medium", pastDays = 21) =>
+  j(`/api/calendar?country=${country}&impacts=${impacts}&past_days=${pastDays}`);
+
+// ETL — self-service incremental refresh (runs the loader server-side)
+export const runEtl = (survey, since) =>
+  fetch(`/api/etl?survey=${survey}` + (since ? `&since=${since}` : ""), { method: "POST" })
+    .then((r) => r.json());
 
 // journal (the app's only writes)
 export const getJournal = (survey) => j(`/api/journal?survey=${survey}`);

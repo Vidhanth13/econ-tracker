@@ -6,6 +6,7 @@ import {
   getJournal, addJournal, patchJournal, delJournal,
 } from "./api";
 import LineChart from "./LineChart";
+import RunEtl from "./RunEtl";
 import PPIExplorer from "./PPIExplorer";
 import JoltsExplorer from "./JoltsExplorer";
 import PceExplorer from "./PceExplorer";
@@ -28,12 +29,14 @@ const NAV_TOP = [
   { key: "overview", label: "Overview", icon: "◎" },
   { key: "calendar", label: "Calendar", icon: "▦" },
 ];
+// Ordered by when each release typically lands in the month (early → late),
+// so the sidebar reads like the trading month unfolds.
 const NAV_SURVEYS = [
-  { key: "cpi", label: "CPI", src: "BLS · CPI", sub: "Consumer prices" },
-  { key: "ppi", label: "PPI", src: "BLS · PPI", sub: "Producer prices" },
-  { key: "jolts", label: "Jobs · JOLTS", src: "BLS · JOLTS", sub: "Job openings & labour flows" },
-  { key: "ces", label: "NFP · CES", src: "BLS · CES", sub: "Nonfarm payrolls" },
-  { key: "pce", label: "PCE", src: "BEA · NIPA", sub: "Spending + prices" },
+  { key: "ces", label: "NFP · CES", src: "Early · 1st Fri", sub: "Nonfarm payrolls" },
+  { key: "jolts", label: "Jobs · JOLTS", src: "Early · ~1st wk", sub: "Job openings & flows" },
+  { key: "cpi", label: "CPI", src: "Mid · ~10th–15th", sub: "Consumer prices" },
+  { key: "ppi", label: "PPI", src: "Mid · ~after CPI", sub: "Producer prices" },
+  { key: "pce", label: "PCE", src: "Late · month-end", sub: "Spending + prices" },
 ];
 const SURVEY_KEYS = new Set(NAV_SURVEYS.map((s) => s.key));
 
@@ -203,15 +206,28 @@ const IMPACT_COL = { High: "#f85149", Medium: "#f0883e", Low: "#6e7681", Holiday
 const saDay = (iso) => new Date(iso).toLocaleDateString("en-ZA", { weekday: "short", day: "2-digit", month: "short", timeZone: "Africa/Johannesburg" });
 const saTime = (iso) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "Africa/Johannesburg" });
 
+const CAL_BACK = [["3W", 21], ["1M", 31], ["3M", 93], ["6M", 186], ["1Y", 365]];
+// The big monthly market-movers Vidhanth trades — matches FF & TradingView title variants.
+const CORE_RX = /\bfomc\b|fed interest rate|federal funds|interest rate decision|\bcpi\b|inflation rate|\bnfp\b|non.?farm|nonfarm|payroll|\bppi\b|producer price|\bpmi\b|ism (manufacturing|services|non)/i;
+const CAL_MODES = [["US · key", "us"], ["Core", "core"], ["All", "all"]];
+const MONTH_NAMES = ["January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December"];
+
 function Calendar() {
   const [d, setD] = useState(null);
-  const [wide, setWide] = useState(false); // false = US key events · true = all
+  const [mode, setMode] = useState("us"); // us | core | all
+  const [back, setBack] = useState(31);     // how far to look back (past_days)
+  const [reloadKey, setReloadKey] = useState(0);
   useEffect(() => {
     let live = true; setD(null);
-    getCalendar(wide ? "all" : "USD", wide ? "" : "High,Medium").then((x) => { if (live) setD(x); });
+    // core fetches all USD impacts then filters by title client-side
+    const country = mode === "all" ? "all" : "USD";
+    const impacts = mode === "us" ? "High,Medium" : "";
+    getCalendar(country, impacts, back).then((x) => { if (live) setD(x); });
     return () => { live = false; };
-  }, [wide]);
+  }, [mode, back, reloadKey]);
 
+  const coreFilter = (list) => mode === "core" ? (list || []).filter((e) => CORE_RX.test(e.title)) : (list || []);
   const group = (list) => {
     const g = []; let c = null;
     for (const e of (list || [])) {
@@ -222,25 +238,97 @@ function Calendar() {
     return g;
   };
 
+  const up = coreFilter(d?.upcoming), past = coreFilter(d?.past);
+
   return (
     <div className="max-w-5xl mx-auto px-6 py-8">
       <div className="flex items-center justify-between mb-1 flex-wrap gap-3">
         <h1 className="text-2xl font-semibold tracking-tight">Calendar</h1>
-        <div className="flex items-center gap-1 bg-[#0d1117] rounded-lg p-1 border border-[#1e2733]">
-          {[["US · key", false], ["All", true]].map(([lbl, k]) => (
-            <button key={lbl} onClick={() => setWide(k)}
-              className={`px-3 py-1 rounded-md text-xs ${wide === k ? "bg-[#1f6feb] text-white" : "text-slate-400 hover:text-slate-200"}`}>{lbl}</button>
-          ))}
+        <div className="flex items-center gap-3 flex-wrap">
+          <div className="flex items-center gap-1 bg-[#0d1117] rounded-lg p-1 border border-[#1e2733]">
+            {CAL_MODES.map(([lbl, k]) => (
+              <button key={k} onClick={() => setMode(k)}
+                className={`px-3 py-1 rounded-md text-xs ${mode === k ? "bg-[#1f6feb] text-white" : "text-slate-400 hover:text-slate-200"}`}>{lbl}</button>
+            ))}
+          </div>
+          <div className="flex items-center gap-1 bg-[#0d1117] rounded-lg p-1 border border-[#1e2733]" title="How far back to show past events">
+            {CAL_BACK.map(([lbl, days]) => (
+              <button key={lbl} onClick={() => setBack(days)}
+                className={`px-2.5 py-1 rounded-md text-xs ${back === days ? "bg-[#1f6feb] text-white" : "text-slate-400 hover:text-slate-200"}`}>{lbl}</button>
+            ))}
+          </div>
+          <RunEtl survey="calendar" onDone={() => setReloadKey((k) => k + 1)} />
         </div>
       </div>
       <p className="text-slate-500 text-sm mb-6">Economic releases · times in SAST · previous · forecast · actual</p>
       {!d ? <div className="text-slate-600 text-sm">Loading…</div> : <>
-        <CalSection title="Upcoming" groups={group(d.upcoming)} empty="No upcoming events in range." />
-        <CalSection title="Past" groups={group(d.past)} empty="No past events in range yet — history builds as releases print." dim />
+        <MonthSequence upcoming={d.upcoming} past={d.past} />
+        <CalSection title="Upcoming" groups={group(up)} empty="No upcoming events in range." />
+        <CalSection title="Past" groups={group(past)} empty="No past events in range yet — history builds as releases print." dim />
       </>}
-      <div className="text-center text-slate-600 text-xs mt-8">calendar.event · ingested from Forex Factory · read-only · no LLM</div>
+      <div className="text-center text-slate-600 text-xs mt-8">calendar.event · ingested from Forex Factory + TradingView history · read-only · no LLM</div>
     </div>
   );
+}
+
+// "How the month looks" — the big releases of the CURRENT month in the order
+// they land (1st → month-end), so Vidhanth can gauge the trading month at a glance.
+function MonthSequence({ upcoming, past }) {
+  const now = new Date();
+  const mo = now.getMonth(), yr = now.getFullYear();
+  const all = [...(past || []), ...(upcoming || [])]
+    .filter((e) => CORE_RX.test(e.title))
+    .filter((e) => { const t = new Date(e.event_at); return t.getMonth() === mo && t.getFullYear() === yr; });
+  // one row per (day + short label): collapse the AHE/CPI sub-prints to the headline
+  const seen = new Set(); const seq = [];
+  for (const e of all.sort((a, b) => (a.event_at < b.event_at ? -1 : 1))) {
+    const lbl = shortRelease(e.title);
+    const key = lbl + saDay(e.event_at);
+    if (seen.has(key)) continue; seen.add(key);
+    seq.push({ ...e, lbl });
+  }
+  if (!seq.length) return null;
+  const nowIso = new Date().toISOString();
+  return (
+    <div className="mb-8">
+      <div className="text-xs uppercase tracking-wider text-slate-500 mb-3">{MONTH_NAMES[mo]} {yr} · the month in order</div>
+      <div className="flex flex-wrap gap-2">
+        {seq.map((e, i) => {
+          const done = e.event_at <= nowIso;
+          const hit = e.actual != null && e.actual !== "";
+          const col = e.surprise == null ? "#7d8590" : e.surprise > 0 ? "#f0883e" : e.surprise < 0 ? "#58a6ff" : "#7d8590";
+          return (
+            <div key={i} className={`rounded-lg border px-3 py-2 ${done ? "bg-[#121821] border-[#1e2733]" : "bg-[#0d1117] border-[#243041]"}`}
+              title={e.title}>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] tabular-nums text-slate-500">{saDay(e.event_at).replace(/^[A-Za-z]+, /, "")}</span>
+                <span className={`text-sm font-medium ${done ? "text-slate-200" : "text-slate-400"}`}>{e.lbl}</span>
+              </div>
+              <div className="text-[11px] mt-0.5" style={{ color: hit ? col : "#6e7681" }}>
+                {hit ? `act ${e.actual}${e.forecast ? ` · fcst ${e.forecast}` : ""}` : (done ? "—" : (e.forecast ? `fcst ${e.forecast}` : "upcoming"))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+// Map a messy FF/TV event title to a short trading label.
+function shortRelease(title) {
+  const t = (title || "").toLowerCase();
+  if (/fomc|fed interest rate|federal funds|interest rate decision/.test(t)) return "FOMC";
+  if (/core (cpi|inflation)/.test(t)) return "Core CPI";
+  if (/\bcpi\b|inflation rate/.test(t)) return "CPI";
+  if (/core (ppi|producer)/.test(t)) return "Core PPI";
+  if (/\bppi\b|producer price/.test(t)) return "PPI";
+  if (/non.?farm|nonfarm|\bnfp\b|payroll/.test(t)) return "NFP";
+  if (/ism manufacturing|manufacturing pmi/.test(t)) return "Mfg PMI";
+  if (/ism (services|non-manufacturing)|services pmi/.test(t)) return "Svc PMI";
+  if (/composite pmi/.test(t)) return "Comp PMI";
+  if (/\bpmi\b/.test(t)) return "PMI";
+  return title;
 }
 
 function CalSection({ title, groups, empty, dim }) {
@@ -309,9 +397,10 @@ function SurveyDashboard({ survey }) {
   const [lookback, setLookback] = useState(1);
   const [history, setHistory] = useState([]);
   const [trend, setTrend] = useState([]);
+  const [reloadKey, setReloadKey] = useState(0);   // bump to remount self-render explorers after an ETL
 
-  // bootstrap — re-runs when the survey changes
-  useEffect(() => {
+  // bootstrap — re-runs when the survey changes (and after a successful ETL)
+  const bootstrap = () => {
     if (SELF_RENDER.has(survey)) { setMonths([]); setHeadline(null); return; }   // dedicated explorers self-fetch
     const hd = SURVEYS[survey].headline;
     setItem(hd);
@@ -321,7 +410,8 @@ function SurveyDashboard({ survey }) {
         setMonths(m); setCats(c); setHeadline(h); setMomentum(mo); setDrivers(dr); setHistory(hi);
         if (m.length) { setTo(m[m.length - 1].value); setFrom(m[Math.max(0, m.length - 37)].value); }
       });
-  }, [survey]);
+  };
+  useEffect(() => { bootstrap(); }, [survey]);
 
   // trend follows item + range
   useEffect(() => {
@@ -359,6 +449,7 @@ function SurveyDashboard({ survey }) {
             </span>}
           </div>
         )}
+        <RunEtl survey={survey} onDone={() => { bootstrap(); setReloadKey((k) => k + 1); }} />
         </div>
       </div>
 
@@ -371,15 +462,15 @@ function SurveyDashboard({ survey }) {
       )}
 
       {/* PPI gets its own pipeline explorer */}
-      {survey === "ppi" && <PPIExplorer />}
+      {survey === "ppi" && <PPIExplorer key={reloadKey} />}
 
       {/* JOLTS gets its own labor-market view */}
-      {survey === "jolts" && <JoltsExplorer />}
+      {survey === "jolts" && <JoltsExplorer key={reloadKey} />}
 
       {/* PCE gets its own consumer-spending view */}
-      {survey === "pce" && <PceExplorer />}
+      {survey === "pce" && <PceExplorer key={reloadKey} />}
 
-      {survey === "ces" && <CesExplorer />}
+      {survey === "ces" && <CesExplorer key={reloadKey} />}
 
       {/* CPI cockpit rows */}
       {survey === "cpi" && <>

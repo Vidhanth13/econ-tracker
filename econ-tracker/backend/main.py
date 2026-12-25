@@ -23,7 +23,7 @@ Endpoints (all accept &survey=cpi|ppi, default cpi):
 from fastapi import FastAPI, Query, Body
 from fastapi.middleware.cors import CORSMiddleware
 from db import query, execute
-import re, json, urllib.request, urllib.parse
+import re, json, os, sys, subprocess, threading, urllib.request, urllib.parse
 from datetime import datetime, timezone
 
 app = FastAPI(title="Econ Tracker API", version="4.0")
@@ -1091,3 +1091,57 @@ def journal_edit(eid: int, payload: dict = Body(...)):
 def journal_del(eid: int):
     execute("DELETE FROM journal.entry WHERE id=%(id)s", {"id": eid}, returning=False)
     return {"ok": True}
+
+
+# ── ETL: self-service incremental refresh (the "Run ETL" button) ────────────
+# Runs the matching incremental loader as a subprocess (no LLM, no truncate) and
+# returns the ETL_RESULT diff it prints. Loaders live in econ-data/ingest and
+# carry their own DB creds + BLS contact via ingest/.env.
+INGEST_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "econ-data", "ingest"))
+ETL_LOADERS = {
+    "cpi": "refresh_cpi.py",
+    "ppi": "refresh_ppi.py",
+    "ces": "load_latest.py",      # CES already incremental
+    "jolts": "refresh_jolts.py",
+    "pce": "refresh_pce.py",
+    "calendar": "load_calendar.py",
+}
+_etl_running = set()
+_etl_lock = threading.Lock()
+
+
+@app.post("/api/etl")
+def run_etl(survey: str = Query(...), since: int = Query(None)):
+    survey = (survey or "").lower()
+    loader = ETL_LOADERS.get(survey)
+    if not loader:
+        return {"ok": False, "message": f"Unknown survey '{survey}'"}
+
+    with _etl_lock:
+        if survey in _etl_running:
+            return {"ok": False, "message": f"{survey.upper()} refresh already running"}
+        _etl_running.add(survey)
+    try:
+        cmd = [sys.executable, os.path.join(INGEST_DIR, loader)]
+        if since:
+            cmd += ["--since", str(since)]
+        proc = subprocess.run(cmd, cwd=INGEST_DIR, capture_output=True, text=True, timeout=600)
+        out = (proc.stdout or "") + (proc.stderr or "")
+        m = None
+        for line in out.splitlines():
+            if line.startswith("ETL_RESULT="):
+                m = line[len("ETL_RESULT="):]
+        if m:
+            res = json.loads(m)
+            res["ok"] = True
+            return res
+        tail = "\n".join([l for l in out.splitlines() if l.strip()][-6:])
+        return {"ok": False, "message": tail or f"{survey.upper()} loader produced no result",
+                "returncode": proc.returncode}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "message": f"{survey.upper()} refresh timed out (>10 min)"}
+    except Exception as ex:
+        return {"ok": False, "message": f"{survey.upper()} refresh failed: {ex}"}
+    finally:
+        with _etl_lock:
+            _etl_running.discard(survey)
