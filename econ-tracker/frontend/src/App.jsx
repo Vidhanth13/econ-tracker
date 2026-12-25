@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   getMonths, getCategories, getTrend,
   getHeadline, getMomentum, getDrivers, getHistory,
-  getJoltsOverview, getCesOverview, getPceOverview, getCalendar,
+  getJoltsOverview, getCesOverview, getPceOverview, getPmiOverview, getCalendar,
   getJournal, addJournal, patchJournal, delJournal,
 } from "./api";
 import LineChart from "./LineChart";
@@ -11,6 +11,7 @@ import PPIExplorer from "./PPIExplorer";
 import JoltsExplorer from "./JoltsExplorer";
 import PceExplorer from "./PceExplorer";
 import CesExplorer from "./CesExplorer";
+import PmiExplorer from "./PmiExplorer";
 
 const UP = "#3fb950", DOWN = "#f85149";
 const SURVEYS = {
@@ -19,10 +20,46 @@ const SURVEYS = {
   jolts: { label: "US JOLTS", headline: null, hero: null, core: null, source: "BLS JOLTS · labor-market flows" },
   pce: { label: "US PCE", headline: null, hero: null, core: null, source: "BEA PCE · consumer spending + prices" },
   ces: { label: "US NFP", headline: null, hero: null, core: null, source: "BLS CES · nonfarm payrolls" },
+  pmi: { label: "US PMI", headline: null, hero: null, core: null, source: "Regional Fed surveys · diffusion index (free stand-in for ISM/S&P)" },
 };
 
 // surveys that render their own dedicated explorer (not the CPI cockpit)
-const SELF_RENDER = new Set(["jolts", "pce", "ces"]);
+const SELF_RENDER = new Set(["jolts", "pce", "ces", "pmi"]);
+
+// Plain-language primer shown at the top of every survey tab: what the data
+// point is, and how a trader reads it. Static copy — no LLM.
+const EXPLAIN = {
+  cpi: {
+    what: "CPI measures the average price change of the basket of goods and services households actually buy, so it is the headline gauge of consumer inflation. It prints monthly as a month-over-month change (seasonally adjusted) and a year-over-year rate.",
+    use: "It is the single biggest driver of Fed rate expectations. A hotter-than-forecast print pushes yields up and pressures stocks (hawkish); a cooler print does the opposite. Watch Core (ex food and energy) and the surprise versus consensus more than the headline.",
+    tab: "The Headline and Core cards up top give the latest print plus whether momentum is accelerating. Use the Category Breakdown to see which items pushed inflation up or down over a 1M to 12M window, and click any driver to load it in the trend chart. Switch the chart between YoY, MoM and Index, and log your read in the Journal.",
+  },
+  ppi: {
+    what: "PPI tracks the prices producers receive at the factory gate, one step upstream of the shops. Because today's wholesale costs become tomorrow's retail prices, it is an early read on where consumer inflation is heading.",
+    use: "Trade it as a CPI leading indicator and a profit-margin signal. PPI rising faster than CPI squeezes company margins; the Final Demand and core trends tell you whether pipeline price pressure is building or fading before it reaches CPI.",
+    tab: "Choose Final Demand for the modern headline, or Commodities to reach back to 1913. Expand the producer-pipeline tree on the left and click a category to drill in; the right panel shows what is moving inside it plus the trend and momentum. Follow a branch like goods into energy to find where price pressure is building.",
+  },
+  pmi: {
+    what: "PMI is a monthly survey of purchasing managers scored as a diffusion index (share reporting growth minus share reporting decline), so it reads the direction and breadth of manufacturing activity, not dollars. The regional Fed surveys here are the free, early-printing cousins of the national ISM and S&P PMI.",
+    use: "It is one of the earliest and most forward-looking reads on the economy. Above the zero line means expansion, falling toward it warns of slowdown. The Prices Paid sub-index front-runs CPI and PPI, so hot input costs here flag inflation pressure before it shows up downstream.",
+    tab: "Click a district card (Philadelphia, New York, Richmond, Dallas) to focus it. In the chart, pick any sub-index and toggle between Current and the 6-month outlook, or change the month range. The 'What's moving' list ranks every sub-index for the latest month, click one to chart it, and keep an eye on Prices Paid.",
+  },
+  pce: {
+    what: "PCE measures what households actually spend and the prices they pay, across a broader and more adaptive basket than CPI. Core PCE is the Fed's official 2% inflation target, which is why it carries extra weight.",
+    use: "Read Core PCE as the gauge the Fed is truly steering by, so it shapes rate policy more than CPI at the margin. The spending side shows where consumers are putting their money, flagging strength or stress category by category.",
+    tab: "Toggle the chart between Spending $ and the Price index for any category you pick. 'Where the money goes' ranks categories by share of wallet, spend growth or price change over your chosen window, and a click charts the row. The hero cards lead with Core PCE, the Fed's target number.",
+  },
+  jolts: {
+    what: "JOLTS counts job openings, hires, quits and layoffs, mapping the plumbing of the labour market rather than just the headline jobs total. The quits rate in particular shows how confident workers feel about leaving for something better.",
+    use: "It is a key labour-tightness gauge the Fed watches for wage-inflation risk. Plenty of openings and high quits means a hot, worker-friendly market (wage pressure, hawkish); falling openings and rising layoffs warn of a cooling economy.",
+    tab: "The hero cards show each flow (openings, hires, quits, layoffs). Use the by-industry breakdown to see which sectors are picking up or slowing, and set the trend's month range to follow a flow over time. Openings and quits are your tightness read.",
+  },
+  ces: {
+    what: "Nonfarm payrolls (CES) is the monthly count of jobs the economy added or lost, alongside average hourly earnings. Payrolls is the single most-watched jobs number on the calendar.",
+    use: "It is a top-tier market mover on release day. A strong beat signals growth but can stoke rate fears if wages run hot; a big miss lifts slowdown and rate-cut bets. Pair the payroll surprise with the earnings (wage) trend for the inflation read.",
+    tab: "Pick a payroll series: nonfarm for the headline, or drill into private and individual sectors to see where jobs were added or lost. Use the window toggle and trend to gauge momentum, and read average hourly earnings for the wage-inflation angle.",
+  },
+};
 
 // Sidebar navigation — the suite shell.
 const NAV_TOP = [
@@ -34,6 +71,7 @@ const NAV_TOP = [
 const NAV_SURVEYS = [
   { key: "ces", label: "NFP · CES", src: "Early · 1st Fri", sub: "Nonfarm payrolls" },
   { key: "jolts", label: "Jobs · JOLTS", src: "Early · ~1st wk", sub: "Job openings & flows" },
+  { key: "pmi", label: "PMI · Regional Fed", src: "Thru month · regional", sub: "Mfg activity + prices paid" },
   { key: "cpi", label: "CPI", src: "Mid · ~10th–15th", sub: "Consumer prices" },
   { key: "ppi", label: "PPI", src: "Mid · ~after CPI", sub: "Producer prices" },
   { key: "pce", label: "PCE", src: "Late · month-end", sub: "Spending + prices" },
@@ -104,7 +142,8 @@ function Overview({ setView }) {
       getHeadline(null, "cpi").catch(() => null), getHistory(null, 24, "cpi").catch(() => []),
       getHeadline(null, "ppi").catch(() => null), getHistory(null, 24, "ppi").catch(() => []),
       getJoltsOverview().catch(() => null), getCesOverview().catch(() => null), getPceOverview().catch(() => null),
-    ]).then((r) => { if (live) setD({ cpi: r[0], cpiH: r[1], ppi: r[2], ppiH: r[3], jolts: r[4], ces: r[5], pce: r[6] }); });
+      getPmiOverview(12).catch(() => null),
+    ]).then((r) => { if (live) setD({ cpi: r[0], cpiH: r[1], ppi: r[2], ppiH: r[3], jolts: r[4], ces: r[5], pce: r[6], pmi: r[7] }); });
     return () => { live = false; };
   }, []);
 
@@ -142,7 +181,20 @@ function Overview({ setView }) {
       spark: null, sparkColor: "#58a6ff" };
   };
 
-  const tiles = [priceTile("cpi", d?.cpi, d?.cpiH), priceTile("ppi", d?.ppi, d?.ppiH), joltsTile(), cesTile(), pceTile()];
+  const pmiTile = () => {
+    const list = d?.pmi || [];
+    const avg = (f) => { const vs = list.map(f).filter((v) => v != null); return vs.length ? vs.reduce((a, b) => a + b, 0) / vs.length : null; };
+    const act = avg((x) => x.value), pp = avg((x) => x.prices_paid?.value);
+    const latest = [...list].sort((a, b) => (a.month < b.month ? -1 : 1)).slice(-1)[0];
+    return { key: "pmi", ...metaOf("pmi"), month: latest?.month_label,
+      big: { label: "Mfg activity · avg diffusion", value: act == null ? "—" : (act > 0 ? "+" : "") + act.toFixed(1), color: act == null ? "#e6edf3" : act >= 0 ? "#3fb950" : "#f85149" },
+      subs: [
+        { label: "Prices paid · avg", value: pp == null ? "—" : pp.toFixed(1), color: "#f0883e" },
+        { label: "Districts", value: String(list.length), color: "#e6edf3" },
+      ], spark: (list[0]?.spark || []).map((p) => p.value), sparkColor: "#58a6ff" };
+  };
+
+  const tiles = [pmiTile(), priceTile("cpi", d?.cpi, d?.cpiH), priceTile("ppi", d?.ppi, d?.ppiH), joltsTile(), cesTile(), pceTile()];
 
   return (
     <div className="max-w-7xl mx-auto px-6 py-8">
@@ -379,6 +431,27 @@ function CalCell({ label, v, strong }) {
   );
 }
 
+function SurveyExplainer({ survey }) {
+  const e = EXPLAIN[survey];
+  if (!e) return null;
+  return (
+    <div className="grid md:grid-cols-3 gap-3 mb-4">
+      <div className="bg-[#0f1620] border border-[#1e2733] rounded-xl p-4">
+        <div className="text-[11px] uppercase tracking-wider text-slate-500 mb-1.5">What it is</div>
+        <div className="text-sm text-slate-300 leading-relaxed">{e.what}</div>
+      </div>
+      <div className="bg-[#0f1620] border border-[#1e2733] rounded-xl p-4">
+        <div className="text-[11px] uppercase tracking-wider text-[#58a6ff] mb-1.5">What it means for markets</div>
+        <div className="text-sm text-slate-300 leading-relaxed">{e.use}</div>
+      </div>
+      <div className="bg-[#0f1620] border border-[#1e2733] rounded-xl p-4">
+        <div className="text-[11px] uppercase tracking-wider text-[#3fb950] mb-1.5">Using this tab</div>
+        <div className="text-sm text-slate-300 leading-relaxed">{e.tab}</div>
+      </div>
+    </div>
+  );
+}
+
 function SurveyDashboard({ survey }) {
   const cfg = SURVEYS[survey];
 
@@ -453,6 +526,9 @@ function SurveyDashboard({ survey }) {
         </div>
       </div>
 
+      {/* Primer — what this data point is + how to trade it (every tab) */}
+      <SurveyExplainer survey={survey} />
+
       {/* Row 1 — Headline hero (CPI/PPI cockpit only) */}
       {!SELF_RENDER.has(survey) && (
         <div className="grid md:grid-cols-2 gap-4 mb-4">
@@ -471,6 +547,9 @@ function SurveyDashboard({ survey }) {
       {survey === "pce" && <PceExplorer key={reloadKey} />}
 
       {survey === "ces" && <CesExplorer key={reloadKey} />}
+
+      {/* PMI gets its own regional-Fed manufacturing view */}
+      {survey === "pmi" && <PmiExplorer key={reloadKey} />}
 
       {/* CPI cockpit rows */}
       {survey === "cpi" && <>

@@ -20,6 +20,7 @@ export const getNode = (item, lookback = 1, survey = "ppi", cls = "fd") =>
 export const getJoltsOverview = (spark = 24) => j(`/api/jolts/overview?spark=${spark}`);
 export const getCesOverview = (spark = 24) => j(`/api/ces/overview?spark=${spark}`);
 export const getPceOverview = () => j(`/api/pce/overview`);
+export const getPmiOverview = (spark = 24) => j(`/api/pmi/overview?spark=${spark}`);
 export const getCalendar = (country = "USD", impacts = "High,Medium", pastDays = 21) =>
   j(`/api/calendar?country=${country}&impacts=${impacts}&past_days=${pastDays}`);
 

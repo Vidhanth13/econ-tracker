@@ -1019,6 +1019,144 @@ def pce_trend(line: int = PCE_HEADLINE, measure: str = "D",
             "line_text": meta[0]["line_text"] if meta else str(line), "points": pts}
 
 
+# ── PMI: regional Fed manufacturing surveys (schema pmi) ────────────────────
+# Free primary-source stand-in for national ISM/S&P PMI (which are licensed). Each
+# survey is a diffusion index: (% up) - (% down), 0-centred (positive = expansion),
+# NOT the ISM 50-scale. Prices Paid/Received front-run CPI/PPI. Pure DB, no LLM.
+def _pmi_ym(year, period):
+    return f"{year}-{int(period[1:]):02d}"
+
+
+def _pmi_de(o):
+    return (o - 1) // 12, f"M{((o - 1) % 12) + 1:02d}"
+
+
+def _pmi_latest_ord(code, horizon="C"):
+    r = query("SELECT max(year*12+CAST(substring(period from 2) AS int)) m "
+              "FROM pmi.observation WHERE survey_code=%(c)s AND horizon=%(h)s",
+              {"c": code, "h": horizon})
+    return r[0]["m"]
+
+
+def _pmi_series(code, ind, horizon="C"):
+    return query(
+        """SELECT year, period, value, mom_chg, yoy_chg
+           FROM pmi.v_report
+           WHERE survey_code=%(c)s AND indicator_code=%(i)s AND horizon=%(h)s
+             AND value IS NOT NULL
+           ORDER BY year, period""",
+        {"c": code, "i": ind, "h": horizon})
+
+
+@app.get("/api/pmi/health")
+def pmi_health():
+    return {"ok": True, "survey": "pmi",
+            "observations": query("SELECT count(*) c FROM pmi.observation")[0]["c"],
+            "surveys": query("SELECT count(*) c FROM pmi.survey")[0]["c"]}
+
+
+@app.get("/api/pmi/surveys")
+def pmi_surveys():
+    rows = query("SELECT survey_code, name, region, headline_ind, source_url, sa "
+                 "FROM pmi.survey ORDER BY sort")
+    out = []
+    for r in rows:
+        mo = _pmi_latest_ord(r["survey_code"])
+        latest = _label(*_pmi_de(mo)) if mo else None
+        out.append({"code": r["survey_code"], "name": r["name"], "region": r["region"],
+                    "headline_ind": r["headline_ind"], "source_url": r["source_url"],
+                    "sa": r["sa"], "latest": latest})
+    return out
+
+
+@app.get("/api/pmi/months")
+def pmi_months(survey: str):
+    rows = query("SELECT DISTINCT year, period FROM pmi.observation "
+                 "WHERE survey_code=%(c)s AND horizon='C' ORDER BY year, period",
+                 {"c": survey})
+    return [{"value": _pmi_ym(r["year"], r["period"]),
+             "label": _label(r["year"], r["period"])} for r in rows]
+
+
+@app.get("/api/pmi/overview")
+def pmi_overview(spark: int = 24):
+    """One tile per survey: headline latest + MoM/YoY point change, a headline
+    sparkline, and the Prices Paid read (the CPI/PPI tie)."""
+    out = []
+    for s in query("SELECT survey_code, name, region, headline_ind FROM pmi.survey ORDER BY sort"):
+        code, head = s["survey_code"], s["headline_ind"]
+        hs = _pmi_series(code, head)
+        if not hs:
+            continue
+        last = hs[-1]
+        spark_pts = [{"ym": _pmi_ym(r["year"], r["period"]), "value": float(r["value"])}
+                     for r in hs[-spark:]]
+        pp = _pmi_series(code, "prices_paid")
+        pp_last = pp[-1] if pp else None
+        out.append({
+            "code": code, "name": s["name"], "region": s["region"],
+            "headline_ind": head,
+            "month": _pmi_ym(last["year"], last["period"]),
+            "month_label": _label(last["year"], last["period"]),
+            "value": float(last["value"]),
+            "mom_chg": float(last["mom_chg"]) if last["mom_chg"] is not None else None,
+            "yoy_chg": float(last["yoy_chg"]) if last["yoy_chg"] is not None else None,
+            "spark": spark_pts,
+            "prices_paid": (None if not pp_last else {
+                "value": float(pp_last["value"]),
+                "mom_chg": float(pp_last["mom_chg"]) if pp_last["mom_chg"] is not None else None,
+                "yoy_chg": float(pp_last["yoy_chg"]) if pp_last["yoy_chg"] is not None else None}),
+        })
+    return out
+
+
+@app.get("/api/pmi/indicators")
+def pmi_indicators(survey: str, month: str = None, horizon: str = "C"):
+    """All sub-indices for a survey at a month (default = that survey's latest),
+    with point-change momentum, flagged for price vs activity + direction."""
+    if month:
+        y, p = int(month.split("-")[0]), f"M{int(month.split('-')[1]):02d}"
+    else:
+        mo = _pmi_latest_ord(survey, horizon)
+        if not mo:
+            return {"survey": survey, "month": None, "indicators": []}
+        y, p = _pmi_de(mo)
+    rows = query(
+        """SELECT r.indicator_code, i.label, i.sort, i.is_price, i.good_up,
+                  r.value, r.mom_chg, r.yoy_chg
+           FROM pmi.v_report r JOIN pmi.indicator i USING (indicator_code)
+           WHERE r.survey_code=%(c)s AND r.horizon=%(h)s AND r.year=%(y)s AND r.period=%(p)s
+           ORDER BY i.sort""",
+        {"c": survey, "h": horizon, "y": y, "p": p})
+    return {"survey": survey, "month": _pmi_ym(y, p), "month_label": _label(y, p),
+            "horizon": horizon,
+            "indicators": [{"code": r["indicator_code"], "label": r["label"],
+                            "is_price": r["is_price"], "good_up": r["good_up"],
+                            "value": float(r["value"]) if r["value"] is not None else None,
+                            "mom_chg": float(r["mom_chg"]) if r["mom_chg"] is not None else None,
+                            "yoy_chg": float(r["yoy_chg"]) if r["yoy_chg"] is not None else None}
+                           for r in rows]}
+
+
+@app.get("/api/pmi/trend")
+def pmi_trend(survey: str, indicator: str = None, horizon: str = "C",
+              frm: str = Query("1900-01", alias="from"), to: str = Query(None)):
+    """One indicator's diffusion index over a window (value + YoY point change)."""
+    if not indicator:
+        hd = query("SELECT headline_ind FROM pmi.survey WHERE survey_code=%(c)s", {"c": survey})
+        indicator = hd[0]["headline_ind"] if hd else "gen_activity"
+    s = _pmi_series(survey, indicator, horizon)
+    fo = _ord(frm) if frm else 0
+    tob = _ord(to) if to else 10 ** 9
+    pts = [{"ym": _pmi_ym(r["year"], r["period"]), "label": _label(r["year"], r["period"]),
+            "value": float(r["value"]),
+            "yoy": float(r["yoy_chg"]) if r["yoy_chg"] is not None else None}
+           for r in s if fo <= (r["year"] * 12 + int(r["period"][1:])) <= tob]
+    meta = query("SELECT label FROM pmi.indicator WHERE indicator_code=%(i)s", {"i": indicator})
+    return {"survey": survey, "indicator": indicator,
+            "label": meta[0]["label"] if meta else indicator, "horizon": horizon, "points": pts}
+
+
 # ── Economic calendar (read-only; data lives in calendar.event, ingested
 #    separately from the Forex Factory feed — the app never calls the feed) ──
 def _cal_num(s):
@@ -1104,6 +1242,7 @@ ETL_LOADERS = {
     "ces": "load_latest.py",      # CES already incremental
     "jolts": "refresh_jolts.py",
     "pce": "refresh_pce.py",
+    "pmi": "refresh_pmi.py",
     "calendar": "load_calendar.py",
 }
 _etl_running = set()
