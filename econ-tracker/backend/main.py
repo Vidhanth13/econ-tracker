@@ -1157,6 +1157,132 @@ def pmi_trend(survey: str, indicator: str = None, horizon: str = "C",
             "label": meta[0]["label"] if meta else indicator, "horizon": horizon, "points": pts}
 
 
+# ── Retail sales: US Census Monthly Retail Trade (schema retail) ────────────
+# Hard read on consumer demand (~70% of GDP). $ millions, 1992->. Convention:
+# SA for MoM & levels, NSA for YoY (matches how the print is quoted). No LLM.
+def _retail_ym(y, p):
+    return f"{y}-{int(p[1:]):02d}"
+
+
+def _rf(v):
+    return float(v) if v is not None else None
+
+
+def _retail_series(code, seasonal):
+    return query(
+        "SELECT year, period, value, mom_pct, yoy_pct FROM retail.v_report "
+        "WHERE category_code=%(c)s AND seasonal=%(s)s AND value IS NOT NULL ORDER BY year, period",
+        {"c": code, "s": seasonal})
+
+
+def _retail_card(code, name=None):
+    sa = _retail_series(code, "S")
+    if not sa:
+        return None
+    nsa = _retail_series(code, "N")
+    last = sa[-1]
+    return {"code": code, "name": name,
+            "level": _rf(last["value"]), "mom": _rf(last["mom_pct"]),
+            "yoy": _rf(nsa[-1]["yoy_pct"]) if nsa else None,
+            "month": _retail_ym(last["year"], last["period"]),
+            "month_label": _label(last["year"], last["period"])}
+
+
+@app.get("/api/retail/health")
+def retail_health():
+    return {"ok": True, "survey": "retail",
+            "observations": query("SELECT count(*) c FROM retail.observation")[0]["c"],
+            "categories": query("SELECT count(*) c FROM retail.category")[0]["c"]}
+
+
+@app.get("/api/retail/months")
+def retail_months():
+    rows = query("SELECT DISTINCT year, period FROM retail.observation "
+                 "WHERE category_code='TOTAL' AND seasonal='S' ORDER BY year, period")
+    return [{"value": _retail_ym(r["year"], r["period"]), "label": _label(r["year"], r["period"])} for r in rows]
+
+
+@app.get("/api/retail/categories")
+def retail_categories():
+    return query("SELECT category_code, name, naics, is_total, display_level, sort "
+                 "FROM retail.category ORDER BY sort")
+
+
+@app.get("/api/retail/overview")
+def retail_overview(spark: int = 24):
+    """Headline + control-group + retail-ex-food cards (level SA, MoM SA, YoY NSA)
+    plus a headline MoM sparkline."""
+    names = {r["category_code"]: r["name"] for r in query("SELECT category_code, name FROM retail.category")}
+    cards = [c for c in (_retail_card(code, names.get(code))
+                         for code in ["TOTAL", "TOT_EXMVGAS", "RETAIL"]) if c]
+    sa = _retail_series("TOTAL", "S")
+    spk = [{"ym": _retail_ym(r["year"], r["period"]), "value": _rf(r["mom_pct"])} for r in sa[-spark:]]
+    return {"month": cards[0]["month"] if cards else None,
+            "month_label": cards[0]["month_label"] if cards else None,
+            "cards": cards, "spark": spk}
+
+
+@app.get("/api/retail/breakdown")
+def retail_breakdown(month: str = None, lookback: int = 1):
+    """Per-category: value (SA $), % change over the lookback window (SA), share
+    of total (SA), and YoY (NSA) for the month (default = latest)."""
+    sa_total = _retail_series("TOTAL", "S")
+    if not sa_total:
+        return {"month": None, "rows": []}
+    if month:
+        y, p = int(month.split("-")[0]), f"M{int(month.split('-')[1]):02d}"
+    else:
+        y, p = sa_total[-1]["year"], sa_total[-1]["period"]
+    ordv = y * 12 + int(p[1:])
+
+    def vals_at(o):
+        yy, mm = (o - 1) // 12, ((o - 1) % 12) + 1
+        rows = query("SELECT category_code, value FROM retail.observation "
+                     "WHERE seasonal='S' AND year=%(y)s AND period=%(p)s AND value IS NOT NULL",
+                     {"y": yy, "p": f"M{mm:02d}"})
+        return {r["category_code"]: float(r["value"]) for r in rows}
+
+    cur, base = vals_at(ordv), vals_at(ordv - lookback)
+    yoy = {r["category_code"]: _rf(r["yoy_pct"]) for r in query(
+        "SELECT category_code, yoy_pct FROM retail.v_report WHERE seasonal='N' AND year=%(y)s AND period=%(p)s",
+        {"y": y, "p": p})}
+    total = cur.get("TOTAL") or 0
+    out = []
+    for m in query("SELECT category_code, name, is_total, display_level, sort FROM retail.category ORDER BY sort"):
+        code = m["category_code"]
+        v = cur.get(code)
+        if v is None:
+            continue
+        b = base.get(code)
+        out.append({"code": code, "name": m["name"], "is_total": m["is_total"],
+                    "display_level": m["display_level"],
+                    "value": v, "win_pct": round((v / b - 1) * 100, 2) if b else None,
+                    "share_pct": round(v / total * 100, 2) if total else None,
+                    "yoy_pct": yoy.get(code)})
+    return {"month": _retail_ym(y, p), "month_label": _label(y, p),
+            "lookback": lookback, "total": total, "rows": out}
+
+
+@app.get("/api/retail/trend")
+def retail_trend(category: str = "TOTAL", measure: str = "level",
+                 frm: str = Query("1992-01", alias="from"), to: str = Query(None)):
+    """One category over time: level ($, SA) | mom (% SA) | yoy (% NSA)."""
+    seasonal = "N" if measure == "yoy" else "S"
+    s = _retail_series(category, seasonal)
+    fo, tob = _ord(frm), (_ord(to) if to else 10 ** 9)
+    pts = []
+    for r in s:
+        o = r["year"] * 12 + int(r["period"][1:])
+        if not (fo <= o <= tob):
+            continue
+        val = _rf(r["value"]) if measure == "level" else _rf(r["mom_pct"]) if measure == "mom" else _rf(r["yoy_pct"])
+        if val is not None:
+            pts.append({"ym": _retail_ym(r["year"], r["period"]),
+                        "label": _label(r["year"], r["period"]), "value": val})
+    nm = query("SELECT name FROM retail.category WHERE category_code=%(c)s", {"c": category})
+    return {"category": category, "name": nm[0]["name"] if nm else category, "measure": measure, "points": pts}
+
+
 # ── Economic calendar (read-only; data lives in calendar.event, ingested
 #    separately from the Forex Factory feed — the app never calls the feed) ──
 def _cal_num(s):
@@ -1243,6 +1369,7 @@ ETL_LOADERS = {
     "jolts": "refresh_jolts.py",
     "pce": "refresh_pce.py",
     "pmi": "refresh_pmi.py",
+    "retail": "refresh_retail.py",
     "calendar": "load_calendar.py",
 }
 _etl_running = set()

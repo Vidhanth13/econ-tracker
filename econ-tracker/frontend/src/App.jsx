@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   getMonths, getCategories, getTrend,
   getHeadline, getMomentum, getDrivers, getHistory,
-  getJoltsOverview, getCesOverview, getPceOverview, getPmiOverview, getCalendar,
+  getJoltsOverview, getCesOverview, getPceOverview, getPmiOverview, getRetailOverview, getCalendar,
   getJournal, addJournal, patchJournal, delJournal,
 } from "./api";
 import LineChart from "./LineChart";
@@ -12,6 +12,7 @@ import JoltsExplorer from "./JoltsExplorer";
 import PceExplorer from "./PceExplorer";
 import CesExplorer from "./CesExplorer";
 import PmiExplorer from "./PmiExplorer";
+import RetailExplorer from "./RetailExplorer";
 
 const UP = "#3fb950", DOWN = "#f85149";
 const SURVEYS = {
@@ -21,10 +22,11 @@ const SURVEYS = {
   pce: { label: "US PCE", headline: null, hero: null, core: null, source: "BEA PCE · consumer spending + prices" },
   ces: { label: "US NFP", headline: null, hero: null, core: null, source: "BLS CES · nonfarm payrolls" },
   pmi: { label: "US PMI", headline: null, hero: null, core: null, source: "Regional Fed surveys · diffusion index (free stand-in for ISM/S&P)" },
+  retail: { label: "US Retail Sales", headline: null, hero: null, core: null, source: "US Census Monthly Retail Trade (MARTS) · consumer spending $" },
 };
 
 // surveys that render their own dedicated explorer (not the CPI cockpit)
-const SELF_RENDER = new Set(["jolts", "pce", "ces", "pmi"]);
+const SELF_RENDER = new Set(["jolts", "pce", "ces", "pmi", "retail"]);
 
 // Plain-language primer shown at the top of every survey tab: what the data
 // point is, and how a trader reads it. Static copy — no LLM.
@@ -59,6 +61,11 @@ const EXPLAIN = {
     use: "It is a top-tier market mover on release day. A strong beat signals growth but can stoke rate fears if wages run hot; a big miss lifts slowdown and rate-cut bets. Pair the payroll surprise with the earnings (wage) trend for the inflation read.",
     tab: "Pick a payroll series: nonfarm for the headline, or drill into private and individual sectors to see where jobs were added or lost. Use the window toggle and trend to gauge momentum, and read average hourly earnings for the wage-inflation angle.",
   },
+  retail: {
+    what: "Retail sales (Census MARTS) is the monthly dollar value of sales at retailers and food-service outlets, the hard read on consumer demand that drives roughly 70% of the economy. It is reported as a month-over-month change (seasonally adjusted) and a year-over-year rate, in dollars.",
+    use: "A strong number signals a resilient consumer and growth, but can lift rate fears; a weak one feeds slowdown bets. Watch the control group (ex autos, gas and building materials) as the cleaner read that feeds GDP, and strip gasoline since its swings are mostly price, not demand.",
+    tab: "The hero cards show total sales plus the ex-auto-and-gas cut. 'Where America shopped' ranks categories by share of total, growth over your 1M to 12M window, or YoY, and a click charts the category. Toggle the chart between Level $, MoM % and YoY %.",
+  },
 };
 
 // Sidebar navigation — the suite shell.
@@ -74,6 +81,7 @@ const NAV_SURVEYS = [
   { key: "pmi", label: "PMI · Regional Fed", src: "Thru month · regional", sub: "Mfg activity + prices paid" },
   { key: "cpi", label: "CPI", src: "Mid · ~10th–15th", sub: "Consumer prices" },
   { key: "ppi", label: "PPI", src: "Mid · ~after CPI", sub: "Producer prices" },
+  { key: "retail", label: "Retail Sales", src: "Mid · ~15th–17th", sub: "Consumer spending $" },
   { key: "pce", label: "PCE", src: "Late · month-end", sub: "Spending + prices" },
 ];
 const SURVEY_KEYS = new Set(NAV_SURVEYS.map((s) => s.key));
@@ -81,11 +89,14 @@ const SURVEY_KEYS = new Set(NAV_SURVEYS.map((s) => s.key));
 // ── Suite shell: left sidebar + the active view ──────────────────────────
 export default function App() {
   const [view, setView] = useState(() => new URLSearchParams(location.search).get("view") || "overview");
+  const [navOpen, setNavOpen] = useState(false);
+  const go = (v) => { setView(v); setNavOpen(false); };
   return (
     <div className="flex min-h-screen bg-[#0a0d12]">
-      <Sidebar view={view} setView={setView} />
+      <Sidebar view={view} setView={go} navOpen={navOpen} setNavOpen={setNavOpen} />
       <main className="flex-1 min-w-0">
-        {view === "overview" && <Overview setView={setView} />}
+        <MobileBar view={view} onMenu={() => setNavOpen(true)} />
+        {view === "overview" && <Overview setView={go} />}
         {view === "calendar" && <Calendar />}
         {SURVEY_KEYS.has(view) && <SurveyDashboard key={view} survey={view} />}
       </main>
@@ -93,7 +104,23 @@ export default function App() {
   );
 }
 
-function Sidebar({ view, setView }) {
+// Mobile-only top bar: hamburger + current view (hidden on md+).
+function MobileBar({ view, onMenu }) {
+  const title = view === "overview" ? "Overview" : view === "calendar" ? "Calendar" : (SURVEYS[view]?.label || view);
+  return (
+    <div className="md:hidden sticky top-0 z-20 flex items-center gap-2 px-4 py-3 bg-[#0d1117]/95 backdrop-blur border-b border-[#1e2733]">
+      <button onClick={onMenu} aria-label="Open menu" className="p-1.5 -ml-1.5 rounded-md text-slate-200 hover:bg-[#1b2430]">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+          <line x1="3" y1="6" x2="21" y2="6" /><line x1="3" y1="12" x2="21" y2="12" /><line x1="3" y1="18" x2="21" y2="18" />
+        </svg>
+      </button>
+      <span className="text-sm font-semibold tracking-tight">Econ Tracker</span>
+      <span className="text-slate-500 text-sm truncate">· {title}</span>
+    </div>
+  );
+}
+
+function Sidebar({ view, setView, navOpen, setNavOpen }) {
   const Item = ({ k, label, src, sub, icon }) => (
     <button onClick={() => setView(k)}
       className={`w-full text-left px-3 py-2 rounded-lg transition-colors flex items-center gap-3 ${
@@ -107,16 +134,31 @@ function Sidebar({ view, setView }) {
     </button>
   );
   return (
-    <aside className="w-56 shrink-0 border-r border-[#1e2733] bg-[#0d1117] px-3 py-5 flex flex-col gap-1 sticky top-0 h-screen">
-      <div className="px-2 mb-4">
-        <div className="text-lg font-semibold tracking-tight">Econ Tracker</div>
-        <div className="text-[11px] text-slate-500">Release cockpit · DB → app</div>
-      </div>
-      {NAV_TOP.map((n) => <Item key={n.key} k={n.key} {...n} />)}
-      <div className="text-[10px] uppercase tracking-wider text-slate-600 px-3 mt-4 mb-1">Data points</div>
-      {NAV_SURVEYS.map((n) => <Item key={n.key} k={n.key} {...n} />)}
-      <div className="mt-auto px-3 text-[10px] text-slate-600 leading-relaxed">no LLM · pure DB → API → app</div>
-    </aside>
+    <>
+      {/* backdrop (mobile only, when drawer open) */}
+      {navOpen && <div className="fixed inset-0 bg-black/60 z-30 md:hidden" onClick={() => setNavOpen(false)} />}
+      <aside className={`w-64 md:w-56 shrink-0 border-r border-[#1e2733] bg-[#0d1117] px-3 py-5 flex flex-col gap-1 z-40 overflow-y-auto
+        fixed inset-y-0 left-0 transition-transform duration-200 ease-out
+        md:sticky md:top-0 md:h-screen md:translate-x-0 md:transition-none
+        ${navOpen ? "translate-x-0" : "-translate-x-full"}`}>
+        <div className="px-2 mb-4 flex items-start justify-between">
+          <div>
+            <div className="text-lg font-semibold tracking-tight">Econ Tracker</div>
+            <div className="text-[11px] text-slate-500">Release cockpit · DB → app</div>
+          </div>
+          <button onClick={() => setNavOpen(false)} aria-label="Close menu"
+            className="md:hidden p-1 -mr-1 rounded-md text-slate-400 hover:text-slate-100 hover:bg-[#1b2430]">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+              <line x1="6" y1="6" x2="18" y2="18" /><line x1="18" y1="6" x2="6" y2="18" />
+            </svg>
+          </button>
+        </div>
+        {NAV_TOP.map((n) => <Item key={n.key} k={n.key} {...n} />)}
+        <div className="text-[10px] uppercase tracking-wider text-slate-600 px-3 mt-4 mb-1">Data points</div>
+        {NAV_SURVEYS.map((n) => <Item key={n.key} k={n.key} {...n} />)}
+        <div className="mt-auto px-3 pt-4 text-[10px] text-slate-600 leading-relaxed">no LLM · pure DB → API → app</div>
+      </aside>
+    </>
   );
 }
 
@@ -142,8 +184,8 @@ function Overview({ setView }) {
       getHeadline(null, "cpi").catch(() => null), getHistory(null, 24, "cpi").catch(() => []),
       getHeadline(null, "ppi").catch(() => null), getHistory(null, 24, "ppi").catch(() => []),
       getJoltsOverview().catch(() => null), getCesOverview().catch(() => null), getPceOverview().catch(() => null),
-      getPmiOverview(12).catch(() => null),
-    ]).then((r) => { if (live) setD({ cpi: r[0], cpiH: r[1], ppi: r[2], ppiH: r[3], jolts: r[4], ces: r[5], pce: r[6], pmi: r[7] }); });
+      getPmiOverview(12).catch(() => null), getRetailOverview(12).catch(() => null),
+    ]).then((r) => { if (live) setD({ cpi: r[0], cpiH: r[1], ppi: r[2], ppiH: r[3], jolts: r[4], ces: r[5], pce: r[6], pmi: r[7], retail: r[8] }); });
     return () => { live = false; };
   }, []);
 
@@ -194,7 +236,15 @@ function Overview({ setView }) {
       ], spark: (list[0]?.spark || []).map((p) => p.value), sparkColor: "#58a6ff" };
   };
 
-  const tiles = [pmiTile(), priceTile("cpi", d?.cpi, d?.cpiH), priceTile("ppi", d?.ppi, d?.ppiH), joltsTile(), cesTile(), pceTile()];
+  const retailTile = () => {
+    const o = d?.retail, h = o?.cards?.[0];
+    return { key: "retail", ...metaOf("retail"), month: o?.month_label,
+      big: { label: "Retail sales MoM (SA)", value: h ? `${h.mom >= 0 ? "+" : ""}${h.mom?.toFixed(2)}%` : "—", color: h ? (h.mom >= 0 ? "#3fb950" : "#f85149") : "#e6edf3" },
+      subs: h ? [{ label: "YoY (NSA)", value: `${h.yoy >= 0 ? "+" : ""}${h.yoy?.toFixed(2)}%`, color: "#e6edf3" }] : [],
+      spark: (o?.spark || []).map((p) => p.value), sparkColor: "#58a6ff" };
+  };
+
+  const tiles = [pmiTile(), priceTile("cpi", d?.cpi, d?.cpiH), priceTile("ppi", d?.ppi, d?.ppiH), retailTile(), joltsTile(), cesTile(), pceTile()];
 
   return (
     <div className="max-w-7xl mx-auto px-6 py-8">
@@ -550,6 +600,9 @@ function SurveyDashboard({ survey }) {
 
       {/* PMI gets its own regional-Fed manufacturing view */}
       {survey === "pmi" && <PmiExplorer key={reloadKey} />}
+
+      {/* Retail sales gets its own consumer-demand view */}
+      {survey === "retail" && <RetailExplorer key={reloadKey} />}
 
       {/* CPI cockpit rows */}
       {survey === "cpi" && <>
